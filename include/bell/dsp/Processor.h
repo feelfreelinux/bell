@@ -11,6 +11,7 @@
 // Bell includes
 #include "bell/Result.h"
 #include "bell/dsp/Compile.h"
+#include "bell/dsp/Error.h"
 #include "bell/dsp/Pipeline.h"
 #include "bell/dsp/Spec.h"
 
@@ -35,9 +36,17 @@ class Processor {
    * @brief Describe the stream process() will be given, compiling the spec
    *
    * A spec that does not suit the stream leaves the audio passing through and
-   * returns the error. An unsupported sample format changes nothing.
+   * returns the error. An unsupported sample format leaves the audio side as
+   * it was and the stream unknown, such a stream should not be processed.
    */
   Expected<PipelineInfo> configure(const StreamShape& shape);
+
+  /**
+   * @brief Why the last configure() left the spec out of the audio
+   *
+   * Unset once a spec is running for the stream, callable from any thread.
+   */
+  std::optional<Error> streamError() const;
 
   /**
    * @brief Replace the pipeline description
@@ -89,13 +98,16 @@ class Processor {
 
   Expected<PipelineInfo> install(const PipelineSpec& candidate,
                                  const StreamShape& shape);
+  // Fails configure() for a stream nothing can be compiled for
+  Expected<PipelineInfo> refuseStream(Error error);
   void applyFade(Block& block) noexcept;
 
   // Control side
   CompileOptions options;
-  std::mutex controlMutex;
+  mutable std::mutex controlMutex;
   PipelineSpec spec;
   std::optional<StreamShape> stream;
+  std::optional<Error> streamFault;
 
   // Handed from the control side to the audio side
   std::atomic<Program*> pending{nullptr};

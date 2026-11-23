@@ -26,7 +26,8 @@ Expected<PipelineInfo> Processor::configure(const StreamShape& shape) {
 
   if (!pcm::supported(shape.inputFormat) ||
       !pcm::supported(shape.outputFormat)) {
-    return fail("sample format must be 16, 24 or 32 bit signed PCM");
+    return refuseStream(Error{
+        std::nullopt, "sample format must be 16, 24 or 32 bit signed PCM"});
   }
 
   auto installed = install(spec, shape);
@@ -34,11 +35,26 @@ Expected<PipelineInfo> Processor::configure(const StreamShape& shape) {
     // The stream has changed regardless, so keep the audio flowing in the
     // new shape by passing it through
     if (auto passthrough = install(PipelineSpec{}, shape); !passthrough) {
-      return passthrough;
+      return refuseStream(passthrough.error());
     }
+    streamFault = installed.error();
+  } else {
+    streamFault.reset();
   }
   stream = shape;
   return installed;
+}
+
+std::optional<Error> Processor::streamError() const {
+  std::scoped_lock lock(controlMutex);
+  return streamFault;
+}
+
+Expected<PipelineInfo> Processor::refuseStream(Error error) {
+  // Nothing was compiled for it, so a spec is only stored until the next one
+  stream.reset();
+  streamFault = error;
+  return nonstd::make_unexpected(std::move(error));
 }
 
 Expected<PipelineInfo> Processor::setSpec(PipelineSpec candidate) {
@@ -52,6 +68,7 @@ Expected<PipelineInfo> Processor::setSpec(PipelineSpec candidate) {
   auto installed = install(candidate, *stream);
   if (installed) {
     spec = std::move(candidate);
+    streamFault.reset();
   }
   return installed;
 }

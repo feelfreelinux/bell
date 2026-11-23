@@ -215,6 +215,48 @@ TEST_CASE("The processor runs interleaved PCM and takes a new spec") {
   CHECK(process() == 20000);
 }
 
+TEST_CASE("The processor remembers a spec its stream left out") {
+  using bell::audio::SampleFormat;
+
+  const StreamShape mono{.sampleRate = 48000, .channels = 1};
+  const StreamShape stereo{.sampleRate = 48000, .channels = 2};
+  const PipelineSpec rightOnly{.nodes = {node(spec::Gain{.gainDb = -6}, {1})}};
+
+  Processor processor;
+  REQUIRE(processor.setSpec(rightOnly));
+  CHECK_FALSE(processor.streamError());
+
+  SUBCASE("until a stream suits it") {
+    CHECK_FALSE(processor.configure(mono));
+    REQUIRE(processor.streamError());
+    CHECK(processor.streamError()->node == 0);
+
+    REQUIRE(processor.configure(stereo));
+    CHECK_FALSE(processor.streamError());
+  }
+
+  SUBCASE("until a spec suits the stream") {
+    CHECK_FALSE(processor.configure(mono));
+    // Refused as well, so the audio still passes through
+    CHECK_FALSE(processor.setSpec(rightOnly));
+    CHECK(processor.streamError());
+
+    REQUIRE(processor.setSpec(PipelineSpec{}));
+    CHECK_FALSE(processor.streamError());
+  }
+
+  SUBCASE("a sample format it cannot run leaves specs stored only") {
+    REQUIRE(processor.configure(stereo));
+    CHECK_FALSE(
+        processor.configure(StreamShape{.inputFormat = SampleFormat::F32}));
+    REQUIRE(processor.streamError());
+    CHECK_FALSE(processor.streamError()->node);
+
+    REQUIRE(processor.setSpec(PipelineSpec{}));
+    CHECK(processor.streamError());
+  }
+}
+
 #ifndef BELL_DISABLE_TAOJSON
 TEST_CASE("JSON is read into a spec, or refused naming the node") {
   const auto parsed = parseTaoJson(tao::json::from_string(R"({

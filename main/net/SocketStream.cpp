@@ -55,13 +55,17 @@ SocketBuffer::int_type SocketBuffer::overflow(int_type c) {
 }
 
 std::streamsize SocketBuffer::xsgetn(char_type* _s, std::streamsize _n) {
+  if (_n <= 0)
+    return 0;
+  // The get area is null until the first read, so no copy from it when empty
   const std::streamsize bn = egptr() - gptr();
   if (_n <= bn) {
     traits_type::copy(_s, gptr(), _n);
     gbump(_n);
     return _n;
   }
-  traits_type::copy(_s, gptr(), bn);
+  if (bn > 0)
+    traits_type::copy(_s, gptr(), bn);
   setg(nullptr, nullptr, nullptr);
   std::streamsize remain = _n - bn;
   char_type* end = _s + _n;
@@ -82,7 +86,11 @@ std::streamsize SocketBuffer::xsgetn(char_type* _s, std::streamsize _n) {
 }
 
 std::streamsize SocketBuffer::xsputn(const char_type* s, std::streamsize n) {
-  if (pptr() + n <= epptr()) {
+  if (n <= 0)
+    return 0;
+  // The put area is null until the first sync(), so compare sizes rather than
+  // offsetting pptr()
+  if (n <= epptr() - pptr()) {
     traits_type::copy(pptr(), s, n);
     pbump(n);
     return n;
