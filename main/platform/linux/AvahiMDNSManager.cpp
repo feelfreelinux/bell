@@ -22,6 +22,9 @@
 #include "fmt/format.h"
 #include "nonstd/expected.hpp"
 
+// System includes
+#include <poll.h>
+
 // Avahi includes
 #include <avahi-client/client.h>
 #include <avahi-client/lookup.h>
@@ -76,6 +79,37 @@ inline std::error_code translateAvahiError(int err) {
   }
 }
 
+// wrap loop with a mutex to make it thread safe
+struct AvahiLoop {
+  AvahiSimplePoll* poll = nullptr;
+  std::recursive_mutex mutex;
+};
+
+// Held around client calls, then wakes the poll so it picks up new watches
+class AvahiLock {
+ public:
+  explicit AvahiLock(AvahiLoop& loop) : loop(loop) { loop.mutex.lock(); }
+  ~AvahiLock() {
+    avahi_simple_poll_wakeup(loop.poll);
+    loop.mutex.unlock();
+  }
+
+  AvahiLock(const AvahiLock&) = delete;
+  AvahiLock& operator=(const AvahiLock&) = delete;
+
+ private:
+  AvahiLoop& loop;
+};
+
+int unlockedPoll(struct pollfd* fds, unsigned int nfds, int timeout,
+                 void* userdata) {
+  auto* loop = static_cast<AvahiLoop*>(userdata);
+  loop->mutex.unlock();
+  const int ret = ::poll(fds, nfds, timeout);
+  loop->mutex.lock();
+  return ret;
+}
+
 // Helper function to parse Avahi TXT records into a map
 inline void parseAvahiTxtValues(
     AvahiStringList* txt,
@@ -99,7 +133,8 @@ inline void parseAvahiTxtValues(
 class AvahiMDNSBrowser : public Browser {
  public:
   // Constructor
-  AvahiMDNSBrowser(AvahiClient* avahiClient) : avahiClient(avahiClient) {}
+  AvahiMDNSBrowser(AvahiClient* avahiClient, AvahiLoop& loop)
+      : avahiClient(avahiClient), loop(loop) {}
 
   ~AvahiMDNSBrowser() override { stopDiscovery(); }
 
@@ -132,6 +167,8 @@ class AvahiMDNSBrowser : public Browser {
                         const std::string& serviceDomain, int interfaceIndex,
                         const Browser::DiscoveryEventCallback& onEvent,
                         bool autoResolveService, bool resolveIpv6) {
+    AvahiLock lock(loop);
+
     // Ensure no previous browse is active
     stopDiscovery();
 
@@ -167,6 +204,7 @@ class AvahiMDNSBrowser : public Browser {
   }
 
   bell::Result<> resolveService(const ServiceRecord& service) override {
+    AvahiLock avahiLock(loop);
     std::scoped_lock lock(serviceMutex);
     return resolveServiceWithProtocol(service, AVAHI_PROTO_UNSPEC);
   }
@@ -180,6 +218,7 @@ class AvahiMDNSBrowser : public Browser {
   }
 
   void stopDiscovery() override {
+    AvahiLock avahiLock(loop);
     std::scoped_lock lock(serviceMutex);
 
     if (avahiBrowser != nullptr) {
@@ -199,6 +238,7 @@ class AvahiMDNSBrowser : public Browser {
 
   // Pointer to the avahi client
   AvahiClient* avahiClient = nullptr;
+  AvahiLoop& loop;
 
   // Pointer to the Avahi browser
   AvahiServiceBrowser* avahiBrowser = nullptr;
@@ -419,7 +459,8 @@ class AvahiMDNSBrowser : public Browser {
 
 class AvahiMDNSAdvertiser : public Advertiser {
  public:
-  AvahiMDNSAdvertiser(AvahiClient* avahiClient) : avahiClient(avahiClient) {}
+  AvahiMDNSAdvertiser(AvahiClient* avahiClient, AvahiLoop& loop)
+      : avahiClient(avahiClient), loop(loop) {}
   ~AvahiMDNSAdvertiser() override { stopAdvertising(); }
 
   // Remove the copy constructor and assignment operator
@@ -445,11 +486,13 @@ class AvahiMDNSAdvertiser : public Advertiser {
   bell::Result<> update(
       const std::string& serviceName,
       const std::unordered_map<std::string, std::string>& txtRecords) override {
+    AvahiLock lock(loop);
     stopAdvertising();
     return doRegister(serviceName, txtRecords);
   }
 
   void stopAdvertising() override {
+    AvahiLock lock(loop);
     if (entryGroup != nullptr) {
       avahi_entry_group_free(entryGroup);
       entryGroup = nullptr;
@@ -460,6 +503,8 @@ class AvahiMDNSAdvertiser : public Advertiser {
   bell::Result<> doRegister(
       const std::string& serviceName,
       const std::unordered_map<std::string, std::string>& txtRecords) {
+    AvahiLock lock(loop);
+
     // Create a new Avahi entry group
     entryGroup =
         avahi_entry_group_new(avahiClient, avahiGroupCallback, nullptr);
@@ -502,6 +547,7 @@ class AvahiMDNSAdvertiser : public Advertiser {
   }
 
   AvahiClient* avahiClient = nullptr;
+  AvahiLoop& loop;
   AvahiEntryGroup* entryGroup = nullptr;
 
   std::string serviceType;
@@ -530,6 +576,8 @@ class AvahiMDNSManager : public Manager, bell::Task {
     if (avahiPoll == nullptr) {
       throw std::runtime_error("Failed to create Avahi poll object");
     }
+    loop.poll = avahiPoll;
+    avahi_simple_poll_set_func(avahiPoll, unlockedPoll, &loop);
 
     // Create the Avahi client
     avahiClient = avahi_client_new(
@@ -568,7 +616,7 @@ class AvahiMDNSManager : public Manager, bell::Task {
       int interfaceIndex, const Browser::DiscoveryEventCallback& onEvent,
       bool autoResolveService, bool /*autoResolveAddresses */,
       bool resolveIPv6) override {
-    auto browser = std::make_unique<AvahiMDNSBrowser>(avahiClient);
+    auto browser = std::make_unique<AvahiMDNSBrowser>(avahiClient, loop);
     auto res = browser->browse(serviceType, serviceDomain, interfaceIndex,
                                onEvent, autoResolveService, resolveIPv6);
 
@@ -585,7 +633,7 @@ class AvahiMDNSManager : public Manager, bell::Task {
       uint16_t port,
       const std::unordered_map<std::string, std::string>& txtRecords,
       int interfaceIndex) override {
-    auto advertiser = std::make_unique<AvahiMDNSAdvertiser>(avahiClient);
+    auto advertiser = std::make_unique<AvahiMDNSAdvertiser>(avahiClient, loop);
     auto res =
         advertiser->advertise(serviceName, serviceType, serviceDomain,
                               serviceHost, port, txtRecords, interfaceIndex);
@@ -610,6 +658,7 @@ class AvahiMDNSManager : public Manager, bell::Task {
  private:
   AvahiSimplePoll* avahiPoll = nullptr;
   AvahiClient* avahiClient = nullptr;
+  AvahiLoop loop;
   bell::Semaphore connectedSemaphore;
 
   // Callback for Avahi client state changes, reports the running state, as well as logs any failures
@@ -635,6 +684,7 @@ class AvahiMDNSManager : public Manager, bell::Task {
   }
 
   void taskLoop() override {
+    std::scoped_lock lock(loop.mutex);
     if (avahi_simple_poll_iterate(avahiPoll, 1000) < 0) {
       BELL_LOG(error, LOG_TAG, "Avahi poll iterate failed, exitting loop {}",
                avahi_strerror(avahi_client_errno(avahiClient)));
